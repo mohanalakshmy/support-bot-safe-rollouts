@@ -1,0 +1,99 @@
+# Runs on every pull request: unit tests first, then the 50-question
+# Promptfoo eval. The PR goes red if any question category falls below the
+# thresholds in evals/gate.yaml. The deploy workflow reuses this file, so
+# nothing is built or deployed unless the same gate passes.
+name: Tests and eval gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      prompt_version:
+        type: string
+        required: false
+        default: ""
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      prompt_version:
+        description: "Prompt version to evaluate (empty = prompts/active.txt)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  evals:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      PROMPT_VERSION: ${{ inputs.prompt_version }}
+      PROMPTFOO_PASS_RATE_THRESHOLD: "0"   # evals/gate.py decides pass/fail per category
+      PROMPTFOO_DISABLE_TELEMETRY: "1"
+      PROMPTFOO_PYTHON: python
+    steps:
+      - name: Check that the API key secret exists
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add a repository secret named ANTHROPIC_API_KEY (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: pip install -r requirements.txt
+
+      - name: Cache help-center snapshot
+        id: kb-cache
+        uses: actions/cache@v6
+        with:
+          path: data/help_center
+          key: help-center-${{ hashFiles('scripts/fetch_help_center.py') }}
+      - name: Download help-center snapshot
+        if: steps.kb-cache.outputs.cache-hit != 'true'
+        run: python scripts/fetch_help_center.py
+
+      - name: Run the 50-question eval
+        run: |
+          echo "Prompt version: ${PROMPT_VERSION:-$(cat prompts/active.txt)}"
+          npx --yes promptfoo@0.128.0 eval -c evals/promptfooconfig.yaml \
+            -o evals/results/latest.json --no-cache --no-progress-bar
+
+      - name: Apply the release gate
+        run: python -m evals.gate evals/results/latest.json --title "Eval gate (prompt ${PROMPT_VERSION:-$(cat prompts/active.txt)})"
+
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-results-${{ github.run_id }}
+          path: evals/results/latest.json
+          if-no-files-found: ignore
