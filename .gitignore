@@ -1,0 +1,28 @@
+# Secrets: never commit these
+.env
+*.env
+!.env.example
+*-key.json
+
+# Downloaded help-center snapshot (rebuilt by `make fetch`)
+data/
+
+# Eval outputs (keep the folder, not the files)
+evals/results/*
+!evals/results/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node (promptfoo cache)
+node_modules/
+.promptfoo/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

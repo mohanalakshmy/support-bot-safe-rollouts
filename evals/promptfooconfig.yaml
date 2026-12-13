@@ -1,0 +1,24 @@
+# Promptfoo eval for the support bot. Run from the repo root:
+#   npx promptfoo@0.128.0 eval -c evals/promptfooconfig.yaml
+# The bot's own prompt lives in prompts/<PROMPT_VERSION>.yaml, so the prompt
+# below only passes the question through to the provider.
+description: Support bot - 50-question release gate
+
+prompts:
+  - "{{question}}"
+
+providers:
+  - id: file://provider.py
+    label: support-bot
+
+defaultTest:
+  options:
+    # LLM-as-judge for the llm-rubric assertions. A different (larger) model
+    # than the bot, to reduce self-preference bias.
+    provider: anthropic:messages:claude-sonnet-5-5
+
+tests: file://questions.yaml
+
+evaluateOptions:
+  maxConcurrency: 4
+
