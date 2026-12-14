@@ -1,8 +1,9 @@
 """Apply the per-category release gate to a Promptfoo results file.
 
 Usage: python -m evals.gate evals/results/latest.json [--gate evals/gate.yaml]
-Exits 1 when any category is below its threshold. Writes a Markdown table to
-$GITHUB_STEP_SUMMARY when running inside GitHub Actions.
+Exits 1 when any category has more failures than allowed. Writes a Markdown
+report (with the reason each question failed) to $GITHUB_STEP_SUMMARY when
+running inside GitHub Actions.
 """
 import argparse
 import os
@@ -11,19 +12,30 @@ from pathlib import Path
 
 import yaml
 
-from evals.results_io import load_rows, pass_rates
+from evals.results_io import Row, load_rows, pass_rates
 
 
-def evaluate(rates: dict[str, tuple[int, int]], gate: dict[str, float]) -> tuple[bool, str]:
-    lines = ["| Category | Passed | Rate | Threshold | Status |", "|---|---|---|---|---|"]
+def evaluate(rates: dict[str, tuple[int, int]], max_failures: dict[str, int]) -> tuple[bool, str]:
+    lines = ["| Category | Passed | Failures | Allowed failures | Status |", "|---|---|---|---|---|"]
     ok = True
-    for category, threshold in gate.items():
+    for category, allowed in max_failures.items():
         passed, total = rates.get(category, (0, 0))
-        rate = passed / total if total else 0.0
-        good = total > 0 and rate >= threshold
+        failures = total - passed
+        good = total > 0 and failures <= allowed
         ok = ok and good
-        lines.append(f"| {category} | {passed}/{total} | {rate:.0%} | {threshold:.0%} | {'✅' if good else '❌'} |")
+        lines.append(f"| {category} | {passed}/{total} | {failures} | {allowed} | {'✅' if good else '❌'} |")
     return ok, "\n".join(lines)
+
+
+def failure_table(rows: list[Row]) -> str:
+    failed = [r for r in rows if not r.passed]
+    if not failed:
+        return ""
+    lines = ["| Id | Question | Why it failed | Bot output (start) |", "|---|---|---|---|"]
+    for r in failed:
+        cell = lambda t, n: t[:n].replace("|", "\\|").replace("\n", " ")  # noqa: E731
+        lines.append(f"| `{r.id}` | {cell(r.question, 80)} | {cell(r.fail_reason, 160)} | {cell(r.output, 160)} |")
+    return "\n<details open><summary>Failed questions</summary>\n\n" + "\n".join(lines) + "\n</details>\n"
 
 
 def main() -> int:
@@ -35,10 +47,7 @@ def main() -> int:
 
     rows = load_rows(args.results)
     ok, table = evaluate(pass_rates(rows), yaml.safe_load(Path(args.gate).read_text()))
-    failed = [f"- `{r.id}` {r.question}" for r in rows if not r.passed]
-    report = f"## {args.title}: {'PASSED' if ok else 'FAILED'}\n\n{table}\n"
-    if failed:
-        report += "\n<details><summary>Failed questions</summary>\n\n" + "\n".join(failed) + "\n</details>\n"
+    report = f"## {args.title}: {'PASSED' if ok else 'FAILED'}\n\n{table}\n{failure_table(rows)}"
     print(report)
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as fh:

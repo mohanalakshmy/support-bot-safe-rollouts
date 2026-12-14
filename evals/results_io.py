@@ -17,6 +17,7 @@ class Row:
     judge_pass: bool | None  # verdict of the llm-rubric (LLM-as-judge) check, if any
     judge_reason: str
     rubric: str
+    fail_reason: str = ""   # first failing check, or the provider error
 
 
 def _metadata(r: dict) -> dict:
@@ -31,8 +32,11 @@ def load_rows(path: str | Path) -> list[Row]:
     for r in results:
         meta = _metadata(r)
         judge_pass, judge_reason, rubric = None, "", ""
+        fail_reason = r.get("error") or ""
         for comp in (r.get("gradingResult") or {}).get("componentResults") or []:
             assertion = comp.get("assertion") or {}
+            if not comp.get("pass") and not fail_reason:
+                fail_reason = f"[{assertion.get('type', '?')}] {comp.get('reason', '')}"
             if assertion.get("type") == "llm-rubric":
                 judge_pass = bool(comp.get("pass"))
                 judge_reason = comp.get("reason", "")
@@ -46,6 +50,7 @@ def load_rows(path: str | Path) -> list[Row]:
             judge_pass=judge_pass,
             judge_reason=judge_reason,
             rubric=rubric,
+            fail_reason=" ".join(str(fail_reason).split()),
         ))
     return sorted(rows, key=lambda x: x.id)
 

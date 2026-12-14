@@ -7,16 +7,23 @@ from app.knowledge_base import KnowledgeBase, Section
 
 
 class FakeClient:
-    """Stands in for anthropic.Anthropic so unit tests never call the API."""
+    """Stands in for anthropic.Anthropic so unit tests never call the API.
 
-    def __init__(self, reply: str):
+    reply: a dict -> returned as a `respond` tool call; a str -> returned as plain text.
+    """
+
+    def __init__(self, reply):
         self.reply = reply
         self.calls: list[dict] = []
         self.messages = self
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
-        return SimpleNamespace(content=[SimpleNamespace(type="text", text=self.reply)])
+        if isinstance(self.reply, dict):
+            block = SimpleNamespace(type="tool_use", name="respond", input=self.reply)
+        else:
+            block = SimpleNamespace(type="text", text=self.reply)
+        return SimpleNamespace(content=[block])
 
 
 @pytest.fixture

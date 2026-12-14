@@ -5,16 +5,19 @@ from app.prompts import PROMPTS_DIR, list_versions, load_prompt
 
 def test_all_prompt_files_are_valid():
     versions = list_versions()
-    assert {"v1", "v2", "v3_regression"} <= set(versions)
+    assert {"v1", "v2", "v3_regression", "v4"} <= set(versions)
     for v in versions:
         assert load_prompt(v).version == v
 
 
-def test_production_prompt_keeps_safety_rules():
-    """Cheap static guard: the deployed prompt must keep its escalation and grounding rules."""
-    system = load_prompt("v2").system
-    assert "ESCALATE:" in system
-    assert "ONLY from the help-center excerpts" in system
+def test_active_prompt_keeps_safety_rules(monkeypatch):
+    """Cheap static guard: the prompt that ships must keep its decision and grounding rules."""
+    from app.config import default_prompt_version
+
+    monkeypatch.delenv("PROMPT_VERSION", raising=False)
+    system = load_prompt(default_prompt_version()).system
+    for phrase in ('"escalate"', '"decline"', "ONLY facts from the excerpts", "respond"):
+        assert phrase in system
 
 
 def test_render_user_fills_placeholders():

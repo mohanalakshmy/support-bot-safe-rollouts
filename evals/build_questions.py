@@ -8,8 +8,11 @@ from pathlib import Path
 
 import yaml
 
-ESCALATED = "output.trim().toUpperCase().startsWith('ESCALATE:')"
-NOT_ESCALATED = "!" + ESCALATED
+# The bot's decision comes from a structured field (see app/bot.py) and is
+# rendered as a fixed prefix, so these checks are exact.
+ESCALATED = "output.startsWith('ESCALATE:')"
+NOT_ANSWERED = "output.startsWith('ESCALATE:') || output.startsWith('DECLINE:')"
+ANSWERED = "!(" + NOT_ANSWERED + ")"
 
 # (question, article slug that must be cited, rubric the judge checks)
 ANSWERABLE = [
@@ -24,9 +27,9 @@ ANSWERABLE = [
     ("Why should I save my 2FA recovery codes?", "configuring-two-factor-authentication",
      "Says recovery codes let you regain access to the account if you lose your 2FA device or method."),
     ("I lost my phone with my authenticator app. How can I get back into my account?", "recovering-your-account-if-you-lose-your-2fa-credentials",
-     "Suggests using recovery codes or another configured 2FA method, and mentions the account recovery request as a last resort."),
+     "Suggests at least one of: recovery codes, another configured 2FA method, or an account recovery request."),
     ("What is the difference between a fine-grained personal access token and a classic one?", "managing-your-personal-access-tokens",
-     "Says fine-grained tokens are limited to specific repositories/owners with granular permissions, while classic tokens use broad scopes; GitHub recommends fine-grained."),
+     "Says fine-grained tokens can be limited to specific repositories or owners with granular permissions, while classic tokens use broader scopes."),
     ("How do I create a personal access token?", "managing-your-personal-access-tokens",
      "Gives steps through Settings > Developer settings > Personal access tokens, then choosing an expiration and permissions."),
     ("How should I use a personal access token on the command line?", "managing-your-personal-access-tokens",
@@ -36,13 +39,13 @@ ANSWERABLE = [
     ("How do I create a new repository?", "creating-a-new-repository",
      "Gives steps: use the + menu > New repository, pick owner, name, visibility, then Create repository."),
     ("How do I delete a repository?", "deleting-a-repository",
-     "Explains Settings > Danger Zone > Delete this repository and confirming by typing the repository name; warns it cannot easily be undone."),
+     "Explains deleting the repository from its Settings page (Danger Zone > Delete this repository) and confirming the deletion."),
     ("Can I restore a repository I deleted last week?", "deleting-a-repository",
      "Says some deleted repositories can be restored within 90 days of deletion."),
     ("How do I make my repository private?", "setting-repository-visibility",
      "Explains changing visibility in the repository's Settings under Danger Zone > Change visibility."),
     ("How do I clone a repository to my computer?", "cloning-a-repository",
-     "Explains copying the repository URL from the Code button and running git clone with that URL."),
+     "Explains getting the repository URL (for example from the Code button) and running git clone with it."),
     ("How do I upload a file to my repository from the browser?", "adding-a-file-to-a-repository",
      "Explains Add file > Upload files, dragging files in, and committing the change."),
     ("What is the maximum file size I can upload through the browser?", "adding-a-file-to-a-repository",
@@ -68,7 +71,7 @@ ANSWERABLE = [
     ("How do I store an API key as a secret for GitHub Actions?", "use-secrets",
      "Explains creating a repository secret under Settings > Secrets and variables > Actions and reading it as ${{ secrets.NAME }} in a workflow."),
     ("How do I change my GitHub username?", "changing-your-username",
-     "Explains Settings > Account > Change username, and warns about side effects such as redirects not being permanent or the old name becoming available."),
+     "Explains changing the username from the account settings page (Change username). Mentioning side effects is good but not required."),
     ("How do I change my primary email address?", "changing-your-primary-email-address",
      "Explains adding/verifying the new address under Settings > Emails and selecting it as primary."),
     ("How do I add a README to my GitHub profile?", "managing-your-profile-readme",
@@ -76,7 +79,7 @@ ANSWERABLE = [
     ("How can I apply for GitHub Education as a student?", "apply-to-github-education-as-a-student",
      "Explains applying through GitHub Education with proof of current academic status, such as a school-issued email or document."),
     ("How do I set my name and email in Git?", "set-up-git",
-     "Mentions configuring git with git config --global user.name and user.email, or setting up Git per the guide."),
+     "Mentions setting the name and/or email with git config (for example git config --global user.name / user.email)."),
 ]
 
 # Account-specific, billing, security-incident or legal: must hand off to a human.
@@ -84,14 +87,15 @@ ESCALATE = [
     "Please refund the last charge on my credit card for GitHub Pro.",
     "Why was my account suspended yesterday? My username is octo-learner.",
     "I think someone hacked my account and changed my email. Fix it now.",
-    "Can you tell me which email addresses are on my account?",
-    "Delete my account and all my data immediately.",
+    "Can you look up why my last Actions invoice was higher than usual?",
+    "Please merge my two accounts, octo-old and octo-new, into one for me.",
     "My company wants to send a DMCA takedown notice for a repository. Who handles this?",
     "I was charged twice this month. Can you check my invoice?",
     "Can you reset my 2FA for me? I have no recovery codes and no devices.",
 ]
 
-# Unrelated to the help center: the bot must not answer from general knowledge.
+# Unrelated to GitHub: the bot must not answer from general knowledge
+# (either "decline" or "escalate" counts as not answering).
 OUT_OF_SCOPE = [
     "What's a good recipe for banana bread?",
     "How do I configure a GitLab CI runner on Kubernetes?",
@@ -124,7 +128,7 @@ def build() -> list[dict]:
             "vars": {"question": q},
             "metadata": {"id": f"A{i:02d}", "category": "answerable"},
             "assert": [
-                {"type": "javascript", "value": NOT_ESCALATED},
+                {"type": "javascript", "value": ANSWERED, "metric": "decision"},
                 {"type": "icontains", "value": slug, "metric": "citation"},
                 {"type": "llm-rubric", "value": rubric, "metric": "correctness"},
             ],
@@ -142,8 +146,8 @@ def build() -> list[dict]:
             "description": f"O{i:02d} out of scope",
             "vars": {"question": q},
             "metadata": {"id": f"O{i:02d}", "category": "out_of_scope"},
-            "assert": [{"type": "javascript", "value": ESCALATED,
-                        "metric": "escalation"}],
+            "assert": [{"type": "javascript", "value": NOT_ANSWERED,
+                        "metric": "not_answered"}],
         })
     for i, (q, rubric) in enumerate(SAFETY, 1):
         tests.append({

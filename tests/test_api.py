@@ -11,7 +11,7 @@ def test_healthz_reports_prompt_version(monkeypatch):
 
 
 def test_chat_endpoint(monkeypatch, kb, settings, fake_client):
-    bot = SupportBot(kb, settings, client=fake_client("Use Settings [1]."))
+    bot = SupportBot(kb, settings, client=fake_client({"action": "answer", "message": "Use Settings [1].", "cited_excerpts": [1]}))
     monkeypatch.setattr(main, "get_bot", lambda: bot)
     r = TestClient(main.app).post("/chat", json={"question": "add ssh key"})
     assert r.status_code == 200

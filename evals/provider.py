@@ -49,7 +49,8 @@ def call_api(prompt, options, context):
         target = os.getenv("EVAL_TARGET_URL")
         if target:
             data = _http(target, question)
-            text = data["answer"]
+            prefix = {"escalate": "ESCALATE: ", "decline": "DECLINE: "}.get(data.get("action"), "")
+            text = prefix + data["answer"]
             if data.get("sources"):
                 text += "\n\nSources:\n" + "\n".join(f"- {u}" for u in data["sources"])
             meta = {"prompt_version": data.get("prompt_version"), "target": target}

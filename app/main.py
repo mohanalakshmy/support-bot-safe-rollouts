@@ -17,6 +17,7 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
+    action: str
     escalated: bool
     sources: list[str]
     prompt_version: str
@@ -43,4 +44,4 @@ def chat(req: ChatRequest) -> ChatResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # e.g. Claude API unreachable or bad API key
         raise HTTPException(status_code=502, detail=f"Model call failed: {type(exc).__name__}") from exc
-    return ChatResponse(**reply.__dict__)
+    return ChatResponse(**reply.__dict__, escalated=reply.escalated)
