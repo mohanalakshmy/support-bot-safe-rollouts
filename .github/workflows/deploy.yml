@@ -1,0 +1,174 @@
+# On every push to main:
+#   1. the same unit tests + eval gate as pull requests
+#   2. build the Docker image and push it to Artifact Registry
+#   3. deploy it to Cloud Run as a canary that gets 10% of traffic
+#   4. run the 50 evals against the canary itself
+#   5. pass -> promote the canary to 100%; fail -> roll traffic back to the
+#      previous stable revision automatically
+#
+# The Cloud Run part only runs once the repository variable GCP_PROJECT_ID
+# and the secret GCP_SA_KEY are set (see README "Deploying to Cloud Run").
+#
+# Regression demo: Actions > "Build, canary and promote" > Run workflow,
+# tick "demo_regression". That ships the deliberately broken prompt
+# (prompts/v3_regression.yaml) straight to the canary, skipping the PR gate,
+# so you can watch the canary eval fail and the rollback happen.
+name: Build, canary and promote
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      demo_regression:
+        description: "Demo: send the broken v3_regression prompt to the canary (expect an automatic rollback)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+  SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'support-bot' }}
+  AR_REPO: ${{ vars.ARTIFACT_REPO || 'support-bot' }}
+  CANARY_PERCENT: "10"
+
+jobs:
+  gate:
+    if: ${{ !inputs.demo_regression }}
+    uses: ./.github/workflows/eval-gate.yml
+    secrets: inherit
+
+  cloud-not-configured:
+    needs: gate
+    if: ${{ vars.GCP_PROJECT_ID == '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "::notice::Tests and evals passed. Skipping build and deploy because the GCP_PROJECT_ID repository variable is not set."
+
+  build:
+    needs: gate
+    # Runs when the gate passed, or when the gate was skipped on purpose for the regression demo.
+    if: ${{ always() && vars.GCP_PROJECT_ID != '' && (needs.gate.result == 'success' || (inputs.demo_regression && needs.gate.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - id: meta
+        run: echo "image=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build and push image
+        run: |
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -t "${{ steps.meta.outputs.image }}" .
+          docker push "${{ steps.meta.outputs.image }}"
+
+  canary:
+    needs: build
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # used by the LLM judge
+      PROMPTFOO_PASS_RATE_THRESHOLD: "0"
+      PROMPTFOO_DISABLE_TELEMETRY: "1"
+      PROMPTFOO_PYTHON: python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: pip install -r requirements.txt
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Choose the prompt version to ship
+        id: prompt
+        run: |
+          if [ "${{ inputs.demo_regression }}" = "true" ]; then v=v3_regression; else v=$(cat prompts/active.txt); fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Shipping prompt version: $v"
+
+      - name: Remember the current stable revision
+        id: stable
+        run: |
+          if gcloud run services describe "$SERVICE" --region "$REGION" --format=json > svc.json 2>/dev/null; then
+            rev=$(python -c "import json; t=json.load(open('svc.json'))['status'].get('traffic', []); print(max(t, key=lambda x: x.get('percent', 0)).get('revisionName', ''))")
+          else
+            rev=""
+          fi
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          echo "Stable revision: ${rev:-none (first deploy)}"
+
+      - name: Deploy new revision with no traffic, tagged "canary"
+        run: |
+          flags=(--image "$IMAGE" --region "$REGION" --no-allow-unauthenticated
+                 --set-env-vars "PROMPT_VERSION=${{ steps.prompt.outputs.version }}"
+                 --set-secrets "ANTHROPIC_API_KEY=anthropic-api-key:latest"
+                 --tag canary --quiet)
+          if [ -n "${{ steps.stable.outputs.revision }}" ]; then flags+=(--no-traffic); fi
+          gcloud run deploy "$SERVICE" "${flags[@]}"
+
+      - name: Send ${{ env.CANARY_PERCENT }}% of traffic to the canary
+        if: steps.stable.outputs.revision != ''
+        run: gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-tags "canary=${CANARY_PERCENT}"
+
+      - name: Find canary URL and get an identity token
+        id: target
+        run: |
+          gcloud run services describe "$SERVICE" --region "$REGION" --format=json > svc.json
+          url=$(python -c "import json; s=json.load(open('svc.json'))['status']; print(next(t['url'] for t in s['traffic'] if t.get('tag') == 'canary'))")
+          main=$(python -c "import json; print(json.load(open('svc.json'))['status']['url'])")
+          token=$(gcloud auth print-identity-token --audiences="$main")
+          echo "::add-mask::$token"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test the canary
+        run: |
+          curl -sf -H "Authorization: Bearer ${{ steps.target.outputs.token }}" "${{ steps.target.outputs.url }}/healthz"
+
+      - name: Run the 50 evals against the canary
+        env:
+          EVAL_TARGET_URL: ${{ steps.target.outputs.url }}
+          EVAL_ID_TOKEN: ${{ steps.target.outputs.token }}
+        run: |
+          npx --yes promptfoo@0.128.0 eval -c evals/promptfooconfig.yaml \
+            -o evals/results/canary.json --no-cache --no-progress-bar
+          python -m evals.gate evals/results/canary.json --title "Canary eval (prompt ${{ steps.prompt.outputs.version }})"
+
+      - name: Promote canary to 100%
+        run: |
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-latest
+          echo "## Promoted ✅ prompt ${{ steps.prompt.outputs.version }} now serves 100% of traffic" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back to the stable revision
+        if: failure() && steps.stable.outputs.revision != ''
+        run: |
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" \
+            --to-revisions "${{ steps.stable.outputs.revision }}=100"
+          echo "## Rolled back ↩️ canary failed; 100% of traffic is back on ${{ steps.stable.outputs.revision }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload canary eval results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: canary-eval-${{ github.run_id }}
+          path: evals/results/canary.json
+          if-no-files-found: ignore
