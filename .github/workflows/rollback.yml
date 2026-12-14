@@ -1,0 +1,39 @@
+# Manual "big red button": send 100% of traffic to an earlier revision.
+# Leave "revision" empty to roll back to the revision before the newest one.
+name: Manual rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Revision name to restore (empty = previous revision)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+  SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'support-bot' }}
+
+jobs:
+  rollback:
+    if: ${{ vars.GCP_PROJECT_ID != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Roll back
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          if [ -z "$REVISION" ]; then
+            REVISION=$(gcloud run revisions list --service "$SERVICE" --region "$REGION" \
+              --sort-by="~metadata.creationTimestamp" --format="value(metadata.name)" | sed -n 2p)
+          fi
+          echo "Restoring $REVISION"
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "${REVISION}=100"
+          echo "## Rolled back to \`$REVISION\`" >> "$GITHUB_STEP_SUMMARY"
